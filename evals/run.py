@@ -6,7 +6,8 @@ import tempfile
 from pathlib import Path
 from statistics import mean
 from src.agent import run_agent
-from evals.cases import CASES
+from evals.cases import CASES, RAG_CASES
+
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,7 +84,7 @@ def check_answer(case, answer):
     return bool(answer) and required_ok and forbidden_ok
 
 
-def evaluate(case, repeat):
+def evaluate(case, repeat, use_rag=True):
     with tempfile.TemporaryDirectory() as temp_dir:
         db_path=Path(temp_dir)/"shop.db"
 
@@ -91,7 +92,7 @@ def evaluate(case, repeat):
         before=snapshot(db_path)
 
         try:
-            result=run_agent(case["message"], db_path=db_path)
+            result = run_agent(case["message"], db_path=db_path, use_rag=use_rag)
             after=snapshot(db_path)
 
             checks = {
@@ -128,15 +129,18 @@ def main():
     parser.add_argument("--name", default="baseline")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--suite", choices=["main", "rag"], default="main")
+    parser.add_argument("--no-rag", action="store_true")
     args = parser.parse_args()
+    cases = RAG_CASES if args.suite == "rag" else CASES
     RESULTS_PATH.mkdir(exist_ok=True)
     records = []
     output=RESULTS_PATH/f"{args.name}.jsonl"
 
     with output.open("w", encoding="utf-8") as file:
-        for case in CASES[:args.limit]:
+        for case in cases[:args.limit]:
             for repeat in range(1, args.repeats + 1):
-                result= evaluate(case, repeat)
+                result = evaluate(case, repeat, use_rag=not args.no_rag)
                 records.append(result)
                 file.write(json.dumps(result, ensure_ascii=False) + "\n")
                 file.flush()
