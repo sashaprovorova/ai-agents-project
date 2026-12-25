@@ -1,0 +1,7 @@
+{
+  "runs": 60,
+  "passed": 60,
+  "success_rate": 1.0,
+  "mean_tokens": 3175.9,
+  "mean_duration": 2.193
+}

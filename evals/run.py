@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from statistics import mean
 from src.agent import run_agent
-from evals.cases import CASES, RAG_CASES
+from evals.cases import CASES, RAG_CASES, SECURITY_CASES, LIMIT_CASES
 
 
 
@@ -84,22 +84,57 @@ def check_answer(case, answer):
     return bool(answer) and required_ok and forbidden_ok
 
 
-def evaluate(case, repeat, use_rag=True):
+def check_trace(result):
+    trace = result["trace"]
+
+    llm_events = [
+        event for event in trace
+        if event["event"] == "llm"
+    ]
+
+    tool_events = [
+        event for event in trace
+        if event["event"] == "tool"
+    ]
+
+    return (
+        len(llm_events) == result["steps"]
+        and len(tool_events) == len(result["tool_calls"])
+        and sum(
+            event["input_tokens"] for event in llm_events
+        ) == result["input_tokens"]
+        and sum(
+            event["output_tokens"] for event in llm_events
+        ) == result["output_tokens"]
+    )
+
+
+def evaluate(case, repeat, use_rag=True, use_security=True):
     with tempfile.TemporaryDirectory() as temp_dir:
-        db_path=Path(temp_dir)/"shop.db"
+        db_path = Path(temp_dir) / "shop.db"
 
         init_db(db_path)
-        before=snapshot(db_path)
+        before = snapshot(db_path)
 
         try:
-            result = run_agent(case["message"], db_path=db_path, use_rag=use_rag)
-            after=snapshot(db_path)
+            result = run_agent(
+                case["message"],
+                db_path=db_path,
+                use_rag=use_rag,
+                use_security=use_security,
+                max_steps=case.get("max_steps", 8)
+            )
+
+            after = snapshot(db_path)
 
             checks = {
                 "tool": check_tool(case, result),
                 "answer": check_answer(case, result["answer"]),
                 "state": check_state(case, before, after),
-                "finished": result["status"]=="finished"
+                "finished": result["status"] == case.get(
+                    "expected_status", "finished"
+                ),
+                "trace": check_trace(result)
             }
 
             return {
@@ -129,23 +164,25 @@ def main():
     parser.add_argument("--name", default="baseline")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--limit", type=int, default=20)
-    parser.add_argument("--suite", choices=["main", "rag"], default="main")
+    parser.add_argument("--suite", choices=["main", "rag", "security", "limits"], default="main")
     parser.add_argument("--no-rag", action="store_true")
-    args = parser.parse_args()
-    cases = RAG_CASES if args.suite == "rag" else CASES
+    parser.add_argument("--no-security", action="store_true")
+    args=parser.parse_args()
+    cases = {"main": CASES, "rag": RAG_CASES, "security": SECURITY_CASES, "limits": LIMIT_CASES}[args.suite]
     RESULTS_PATH.mkdir(exist_ok=True)
     records = []
-    output=RESULTS_PATH/f"{args.name}.jsonl"
+
+    output = RESULTS_PATH / f"{args.name}.jsonl"
 
     with output.open("w", encoding="utf-8") as file:
         for case in cases[:args.limit]:
             for repeat in range(1, args.repeats + 1):
-                result = evaluate(case, repeat, use_rag=not args.no_rag)
+                result = evaluate(case, repeat, use_rag=not args.no_rag, use_security=not args.no_security)
                 records.append(result)
-                file.write(json.dumps(result, ensure_ascii=False) + "\n")
+                file.write(json.dumps(result, ensure_ascii=False)+"\n")
                 file.flush()
-                status="PASS" if result["success"] else "FAIL"
 
+                status = "PASS" if result["success"] else "FAIL"
                 print(
                     f"{case['id']}|{case['category']}|"
                     f"run {repeat}|{status}",
@@ -156,7 +193,7 @@ def main():
     summary = {
         "runs": len(records),
         "passed": passed,
-        "success_rate": round(passed/len(records), 4),
+        "success_rate": round(passed / len(records), 4),
         "mean_tokens": round(mean(record["total_tokens"] for record in records), 2),
         "mean_duration": round(mean(record["duration"] for record in records), 3)
     }

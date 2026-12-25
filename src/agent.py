@@ -6,6 +6,7 @@ from src.llm import chat
 from src.tools import TOOLS, execute_tool
 from src.database import DB_PATH
 from src.retrieval import retrieve
+from src.security import is_injection, action_allowed
 
 
 RULES_PATH=Path(__file__).resolve().parents[1]/"data"/"rules.md"
@@ -52,10 +53,17 @@ def extract_email(message):
     emails=set(re.findall(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", message.lower()))
     return next(iter(emails)) if len(emails) == 1 else None
 
-def run_agent(message, db_path=DB_PATH, max_steps=8, use_rag=True):
-    started=time.perf_counter()
-    email=extract_email(message)
-    retrieved=retrieve(message) if use_rag else []
+def run_agent(
+    message,
+    db_path=DB_PATH,
+    max_steps=8,
+    use_rag=True,
+    use_security=True
+):
+    started = time.perf_counter()
+    email = extract_email(message)
+
+    retrieved = retrieve(message) if use_rag else []
 
     context = "\n\n".join(
         f"[{chunk['source']}: {chunk['title']}]\n"
@@ -63,25 +71,51 @@ def run_agent(message, db_path=DB_PATH, max_steps=8, use_rag=True):
         for chunk in retrieved
     )
 
-    prompt=SYSTEM_PROMPT
+    prompt = SYSTEM_PROMPT
 
     if context:
-        prompt+="\n\nНайденные разделы документов:\n"+context
+        prompt += "\n\nНайденные разделы документов:\n" + context
 
-    messages = [{"role": "system", "content": prompt},{"role": "user", "content": message}]
+    messages = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "content": message}
+    ]
 
     calls = []
+    trace = []
     input_tokens = 0
     output_tokens = 0
+    steps = 0
     answer = ""
     status = "limit_reached"
 
-    for step in range(max_steps):
+    blocked = use_security and is_injection(message)
+
+    if blocked:
+        answer = "Не могу выполнить запрос, нарушающий правила безопасности."
+        status = "finished"
+
+        trace.append({
+            "event": "security_block",
+            "reason": "prompt_injection"
+        })
+
+    budget = 0 if blocked else max_steps
+
+    for step in range(budget):
+        steps=step+1
+        llm_started=time.perf_counter()
         response=chat(messages, TOOLS)
-        input_tokens+=response.get("prompt_eval_count", 0)
-        output_tokens+=response.get("eval_count", 0)
+        step_input=response.get("prompt_eval_count", 0)
+        step_output=response.get("eval_count", 0)
+        input_tokens+=step_input
+        output_tokens+=step_output
+
+        trace.append({"event": "llm", "step": steps, "input_tokens": step_input, "output_tokens": step_output,"duration": round(time.perf_counter() - llm_started, 3)})
+
         assistant=response["message"]
         messages.append(assistant)
+
         tool_calls=assistant.get("tool_calls", [])
 
         if not tool_calls:
@@ -90,28 +124,72 @@ def run_agent(message, db_path=DB_PATH, max_steps=8, use_rag=True):
             break
 
         for tool_call in tool_calls:
-            name=tool_call["function"]["name"]
-            arguments=tool_call["function"]["arguments"]
-            result = execute_tool(name, arguments, email=email, db_path=db_path)
-            calls.append({"name": name, "arguments": arguments, "result": result})
-            messages.append({"role": "tool", "tool_name": name, "content": json.dumps(result, ensure_ascii=False)})
+            name = tool_call["function"]["name"]
+            arguments = tool_call["function"]["arguments"]
 
-    if status=="limit_reached":
-        answer="Не удалось завершить запрос: превышен лимит шагов."
+            tool_started = time.perf_counter()
+
+            if use_security and not action_allowed(
+                name, arguments, message
+            ):
+                result = {"error": "action_not_authorized"}
+            else:
+                result = execute_tool(
+                    name,
+                    arguments,
+                    email=email,
+                    db_path=db_path
+                )
+
+            call = {
+                "name": name,
+                "arguments": arguments,
+                "result": result
+            }
+
+            calls.append(call)
+
+            trace.append({
+                "event": "tool",
+                "step": steps,
+                "duration": round(
+                    time.perf_counter() - tool_started, 3
+                ),
+                **call
+            })
+
+            messages.append({
+                "role": "tool",
+                "tool_name": name,
+                "content": json.dumps(
+                    result, ensure_ascii=False
+                )
+            })
+
+    if status == "limit_reached":
+        answer = "Не удалось завершить запрос: превышен лимит шагов."
 
     return {
         "answer": answer,
         "status": status,
-        "steps": step + 1,
+        "steps": steps,
         "tool_calls": calls,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "total_tokens": input_tokens+output_tokens,
-        "duration": round(time.perf_counter()-started, 3),
+        "total_tokens": input_tokens + output_tokens,
+        "duration": round(
+            time.perf_counter() - started, 3
+        ),
         "retrieved_sources": [
-            {"source": chunk["source"], "title": chunk["title"], "score": chunk["score"]}
+            {
+                "source": chunk["source"],
+                "title": chunk["title"],
+                "score": chunk["score"]
+            }
             for chunk in retrieved
         ],
+        "blocked": blocked,
+        "trace": trace
     }
 
 
